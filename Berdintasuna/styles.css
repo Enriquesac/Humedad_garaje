@@ -211,3 +211,28 @@ dialog .actions{justify-content:flex-end}
 @container (max-width:215px){.kpi .bottom .lucide{display:none}.kpi .bottom{gap:5px}}
 @container (max-width:178px){.kpi .bottom .repeat-unit{display:none}}
 @container (max-width:150px){.kpi .bottom{flex-direction:column;align-items:flex-start}}
+.soil-points,.soil-inputs{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}
+.soil-points{margin-top:17px}
+.soil-point{background:#f6f9fc;padding:15px 17px;border-radius:11px}
+.soil-point h3{display:flex;align-items:center;gap:8px}
+.soil-point h3 small{font-weight:500;letter-spacing:0}
+.soil-point .value{margin:8px 0 4px;font-size:25px}
+.soil-history{margin-top:16px;border-top:1px solid var(--border);padding-top:14px}
+.soil-history summary{cursor:pointer;color:var(--teal);font-size:13px;font-weight:600;line-height:1.55}
+.soil-history .scroll{max-height:300px}
+.soil-history .lucide{height:15px}
+.soil-input{position:relative}
+.soil-input input{padding:0 30px 0 10px}
+.soil-input span{position:absolute;right:9px;top:12px;color:var(--muted)}
+.soil-inputs .dot{margin-right:3px}
+.soil-points+.hint,.soil-history+.hint{margin-top:14px}
+@media(max-width:680px){
+  .soil-points{gap:7px;grid-template-columns:1fr}
+  .soil-point{padding:11px;display:grid;grid-template-columns:1fr auto;align-items:center}
+  .soil-point .value{font-size:21px;grid-row:1/3;grid-column:2}
+  .soil-inputs{gap:7px}
+  .soil-inputs .field{font-size:11px}
+  .soil-inputs .dot{display:none}
+  .soil-input input{padding-left:6px;padding-right:24px}
+  .soil-input span{right:6px}
+}

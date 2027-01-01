@@ -33,4 +33,8 @@ with zipfile.ZipFile(ROOT.parent/'Berdintasuna.zip','w',zipfile.ZIP_DEFLATED) as
     for path in sorted(ROOT.rglob('*')):
         if path.is_file() and path.suffix in {'.html','.css','.js','.cjs','.svg','.py','.woff2','.txt','.md'}:
             z.write(path, path.relative_to(ROOT.parent))
+with zipfile.ZipFile(ROOT.parent/'Berdintasuna-GitHub.zip','w',zipfile.ZIP_DEFLATED) as z:
+    z.write(out,out.name)
+    for name in ['README.md','analisis.js','app.js','archivos.js','styles.css','pruebas.cjs','empaquetar.py']:
+        z.write(ROOT/name,ROOT.name+'/'+name)
 print(out.name, out.stat().st_size, 'bytes')

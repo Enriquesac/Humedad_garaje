@@ -69,19 +69,23 @@ function parseSheet(matrix,filename,mac=false){
   if(errors.length)throw Error(`${errors.length} filas no válidas (${errors.slice(0,6).join(', ')}${errors.length>6?'…':''}). Revisa fecha, sensor, temperatura y HR.`);
   return result;
 }
-async function fileRows(file){
+async function openBook(file){
   if(file.size>15e6)throw Error('El archivo supera 15 MB.');
   const buf=await file.arrayBuffer();
   let book;
   if(/\.csv$/i.test(file.name)){
     let text=new TextDecoder().decode(buf);
     if(text.includes('\ufffd'))text=new TextDecoder('windows-1252').decode(buf);
-    const header=text.split(/\r?\n/).find(x=>/temp/i.test(x)&&/hum|HR|RH/i.test(x))||text.split('\n')[0];
+    const header=text.split(/\r?\n/).find(x=>(/temp/i.test(x)&&/hum|HR|RH/i.test(x))||/TS[123]/i.test(x))||text.split('\n')[0];
     const FS=header.includes(';')?';':header.includes('\t')?'\t':',';
     book=XLSX.read(text,{type:'string',raw:true,FS});
   }else if(/\.xls[xm]?$/i.test(file.name)){
     book=XLSX.read(buf,{type:'array',cellNF:true});
   }else throw Error('Se admite CSV, XLS, XLSM o XLSX.');
+  return book;
+}
+async function fileRows(file){
+  const book=await openBook(file);
   const collected=[];
   const sheets=book.SheetNames.some(v=>clean(v)==='lecturas')?book.SheetNames.filter(v=>clean(v)==='lecturas'):book.SheetNames;
   for(const name of sheets){
@@ -108,6 +112,65 @@ function combine(base,incoming){
   return base.filter(r=>!replaced.has(r[0]+r[1])).concat(incoming);
 }
 const dateStr=h=>iso(h)+' '+time(h);
+function soilNumber(value,g){
+  const str=String(value??'').trim().replace(',','.');
+  if(!str)return null;
+  if(!/^[+-]?\d+(?:\.\d{1,2})?$/.test(str))throw Error(`Introduce ${tsName(g)} en °C con hasta dos decimales.`);
+  return Number(str);
+}
+function parseSoilTime(value,mac){
+  if(typeof value==='number'){
+    const dt=XLSX.SSF.parse_date_code(value,{date1904:mac});
+    if(!dt||dt.S)throw Error('Indica fecha y hora con precisión de minutos.');
+    return soilMinute(`${dt.y}-${pad(dt.m)}-${pad(dt.d)}T${pad(dt.H)}:${pad(dt.M)}`);
+  }
+  const match=String(value??'').trim().match(/^(\d{1,4})[./-](\d{1,2})[./-](\d{1,4})(?:[T ]+(\d{1,2}):(\d{2})(?::00)?)?$/);
+  if(!match)throw Error('Indica fecha y hora en formato dd/mm/aaaa hh:mm.');
+  const [y,d]=match[1].length===4?[match[1],match[3]]:[match[3],match[1]];
+  return soilMinute(`${y}-${pad(match[2])}-${pad(d)}T${pad(match[4]||0)}:${match[5]||'00'}`);
+}
+function soilSheet(book){
+  const name=book.SheetNames.find(n=>clean(n)==='suelo')||book.SheetNames[0];
+  const sheet=book.Sheets[name];
+  if(!sheet?.['!ref'])throw Error('No hay mediciones de suelo.');
+  const area=XLSX.utils.decode_range(sheet['!ref']);
+  if(area.e.r>20000||area.e.c>50)throw Error('La hoja Suelo es demasiado grande.');
+  const matrix=XLSX.utils.sheet_to_json(sheet,{header:1,defval:null,raw:true,blankrows:true});
+  const header=matrix[0].map(clean);
+  const dt=header.findIndex(x=>/^fecha|^date/.test(x));
+  const columns=GS.map(g=>header.findIndex(x=>x.split(/[\s(]/)[0]===tsName(g).toLowerCase()));
+  if(dt<0||columns.some(c=>c<0))throw Error('Faltan columnas en la hoja Suelo. Usa Fecha y hora, TS1, TS2 y TS3.');
+  const entries=[];
+  for(let i=1;i<matrix.length;i++){
+    const row=matrix[i];
+    if(!row.some(x=>String(x??'').trim()))continue;
+    try{
+      const cell=sheet[XLSX.utils.encode_cell({r:i+area.s.r,c:dt+area.s.c})];
+      const entry={m:parseSoilTime(cell?.v,book.Workbook?.WBProps?.date1904)};
+      GS.forEach((g,j)=>entry[g]=soilNumber(row[columns[j]],g));
+      soilLog([entry]);
+      entries.push(entry);
+    }catch(error){throw Error(`Fila ${i+area.s.r+1}: ${error.message}`)}
+  }
+  if(!entries.length)throw Error('La hoja Suelo no contiene mediciones.');
+  return soilLog(entries);
+}
+async function readSoilFile(file){
+  return soilSheet(await openBook(file));
+}
+function mergeSoil(base,incoming){
+  const merged=new Map(base.map(r=>[r.m,{...r}]));
+  let replaced=0;
+  for(const entry of incoming){
+    const r=merged.get(entry.m)||{m:entry.m};
+    for(const g of GS)if(entry[g]!=null){
+      if(r[g]!=null)replaced++;
+      r[g]=entry[g];
+    }
+    merged.set(entry.m,r);
+  }
+  return {entries:soilLog([...merged.values()]),replaced};
+}
 function workbook(){
   const wb=XLSX.utils.book_new();
   function sheet(name,head,body){
@@ -116,14 +179,16 @@ function workbook(){
     ws['!autofilter']={ref:ws['!ref']};
     XLSX.utils.book_append_sheet(wb,ws,name);
   }
-  sheet('Parámetros',['Parámetro','Valor'],[['Desde',state.from],['Hasta',state.to],['Zona',zones[state.zone]],['Margen (hPa)',state.margin],['Umbral HR (%)',state.threshold],['Superficie (°C)',state.surface],['Hora','Reloj del registrador'],['Comparación','Interior menos Entrada'],['Ventilación','Potencial de secado, no regula la ventilación obligatoria']]);
+  sheet('Parámetros',['Parámetro','Valor'],[['Desde',state.from],['Hasta',state.to],['Zona',zones[state.zone]],['Margen (hPa)',state.margin],['Umbral HR (%)',state.threshold],['Suelo','Última TS de cada punto hasta su próxima medición'],['Horas evaluadas de suelo',A.soil.total],['Horas con riesgo en algún punto',A.soil.total?A.soil.count:null],['Hora','Reloj del registrador'],['Comparación','Interior menos Entrada'],['Ventilación','Potencial de secado, no regula la ventilación obligatoria']]);
   sheet('Lecturas',['Fecha y hora','Sensor','Temperatura (°C)','Humedad (%)','Humedad absoluta (g/m³)','Presión (hPa)','Rocío (°C)'],A.raw.map(([h,s,t,r])=>{
     const {a,e,d}=magnus(t,r);return [dateStr(h),s,t,r,a,e,d];
   }));
   sheet('Comparación',['Fecha y hora','N.º de G disponibles',...keys.flatMap(k=>['Entrada','Interior','Diferencia'].map(l=>l+' '+metrics[k][0]+' '+(k==='r'&&l==='Diferencia'?'pts':metrics[k][1]))),'Secado'],A.pairs.map(x=>[dateStr(x.h),x.n,...keys.flatMap(k=>[x.o[k],x.g[k],x.delta[k]]),statusNames[x.status]]));
   sheet('Perfil horario',['Hora','Pares','Δ HR (pts)','Distancia HR (pts)','Δ presión (hPa)',...statusNames],A.hours.map(x=>[time(x.i),x.count,x.delta?.r,x.abs,x.delta?.e,...x.counts]));
   sheet('Episodios',['Inicio','Fin','Horas','HR máxima (%)','HR media (%)'],A.episodes.map(w=>[dateStr(w[0].h),dateStr(w.at(-1).h),w.length,extreme(w,x=>x.g.r).g.r,mean(w,x=>x.g.r)]));
-  sheet('Condensación',['Inicio','Fin','Horas','Rocío máximo (°C)'],A.risk.map(w=>[dateStr(w[0].h),dateStr(w.at(-1).h),w.length,extreme(w,x=>x.g.d).g.d]));
+  sheet('Suelo',['Fecha y hora','TS1 (°C)','TS2 (°C)','TS3 (°C)'],A.soil.log.map(r=>[soilDate(r.m).replace('T',' '),...GS.map(g=>r[g]??null)]));
+  sheet('Suelo horario',['Hora de aire','Sensor','Punto','Medido el','Suelo (°C)','Rocío (°C)','Suelo menos rocío (°C)','Riesgo'],A.soil.points.flatMap(p=>p.samples.map(x=>[dateStr(x.h),p.g,p.ts,x.m==null?null:soilDate(x.m).replace('T',' '),x.t,x.dew,x.margin,x.m==null?'Sin medición':x.risk?'Sí':'No'])));
+  sheet('Condensación',['Sensor','Punto','Inicio','Última hora','Horas','Rocío máximo (°C)','Margen mínimo (°C)'],A.soil.episodes.map(({g,ts,w,low})=>[g,ts,dateStr(w[0].h),dateStr(w.at(-1).h),w.length,extreme(w,x=>x.dew).dew,low.margin]));
   sheet('Cobertura',['Sensor','Lecturas','Horas únicas','Horas ausentes internas','Horas repetidas'],A.sensors.map(x=>[x.name,x.raw,x.count,x.missing,x.dupes.length]));
   return wb;
 }
@@ -148,7 +213,7 @@ function pdfReport(){
     text(periodText()+'     |     '+zones[state.zone]+'     |     '+num(A.pairs.length,0)+' horas comparables',16,46,10,teal,true);
     box(16,279,178,.3,'#dde6ed');
     text('Garaje Berdintasuna    /    '+new Date().toLocaleDateString('es-ES'),16,286,9,gray);
-    text(n+' / 3',181,286,9,gray);
+    text(n+' / 4',181,286,9,gray);
   }
   function grid(y,head,body,cols,h=9){
     [head,...body].forEach((r,i)=>{
@@ -156,7 +221,7 @@ function pdfReport(){
       r.forEach((v,j)=>text(v,cols[j],y+i*h+h*.68,9,i?ink:'#ffffff',!i||!j));
     });
   }
-  const {stats:s,episodes,risk}=A;
+  const {stats:s,episodes,soil}=A;
   page(1,'Resumen ambiental');
   title('Interior y Entrada a la misma hora',60);
   grid(66,['Indicador','Interior','Entrada','Diferencia'],keys.map(k=>[metrics[k][0],num(s.g?.[k],2)+' '+metrics[k][1],num(s.o?.[k],2)+' '+metrics[k][1],plus(s.delta?.[k],2)+' '+(k==='r'?'pts':metrics[k][1])]),[19,82,120,155]);
@@ -180,10 +245,23 @@ function pdfReport(){
   title(`Episodios con humedad relativa de al menos ${state.threshold} %`,61);
   para(`Se detectaron ${episodes.length} episodios. Se muestran hasta cinco de los más largos. Los huecos interrumpen la racha.`,70);
   grid(81,['Inicio','Fin','Horas','HR máxima'],episodes.slice(0,5).map(w=>[dateStr(w[0].h),dateStr(w.at(-1).h),w.length,num(extreme(w,x=>x.g.r).g.r)+' %']),[19,73,125,155]);
-  title('Simulación de condensación',150);
-  para(`Superficie simulada a ${num(state.surface)} °C: en ${risk.reduce((n,w)=>n+w.length,0)} de ${A.interior.length} horas interiores, el punto de rocío alcanzó o superó esa temperatura. Es una simulación: confirmar condensación requiere medir la superficie real.`,159);
+  title('Condensación en el suelo',150);
+  para(soil.total?`En ${soil.count} de ${soil.total} horas evaluables (${pct(soil.count,soil.total)}), el rocío alcanzó o superó la temperatura de suelo vigente en algún punto. Cada hora se cuenta una sola vez. Consulta el detalle por punto en la página siguiente.`:'No hay horas con mediciones de suelo y aire coincidentes en los puntos seleccionados. No se puede evaluar el riesgo de condensación.',159);
   title('Calidad de las mediciones',183);
   grid(189,['Sensor','Lecturas','Horas únicas','Huecos (h)','Horas repetidas'],A.sensors.map(x=>[x.name,x.raw,x.count,x.missing,x.dupes.length]),[19,51,84,124,154]);
   para('Se agrupan las lecturas por sensor y hora de reloj. Los huecos se cuentan entre la primera y la última hora de cada sensor. Entrada se toma como referencia exterior. Cálculo de presión de vapor y rocío mediante la aproximación de Magnus.',247);
+  page(4,'Temperaturas de suelo y rocío');
+  title('Evaluación por punto',60);
+  grid(66,['Punto','Aire (h)','Con suelo (h)','Riesgo (h)','Riesgo (%)','Margen mín.'],soil.points.map(p=>[p.ts+' / '+p.g,p.samples.length,p.valid.length,p.valid.length?p.count:'-',p.valid.length?pct(p.count,p.valid.length):'-',p.low?plus(p.low.margin,2)+' °C':'-']),[19,47,70,102,131,160]);
+  para('El margen es suelo menos punto de rocío en el mismo lugar. Un valor cero o negativo indica riesgo. Se conserva la última TS medida en cada punto hasta la siguiente visita con lectura de ese punto. No se evalúan las horas anteriores a la primera medición.',112);
+  title('Últimas mediciones aplicadas en el periodo',139);
+  grid(145,['Punto','Medido el','Suelo','Última hora evaluada'],soil.points.map(p=>{
+    const x=p.valid.at(-1);
+    return [p.ts,x?soilDate(x.m).replace('T',' '):'-',x?num(x.t,2)+' °C':'-',x?dateStr(x.h):'-'];
+  }),[19,49,105,138]);
+  title('Episodios de riesgo más largos',196);
+  if(soil.episodes.length)grid(202,['Punto','Inicio','Última hora','Horas','Margen mín.'],soil.episodes.slice(0,5).map(({ts,w,low})=>[ts,dateStr(w[0].h),dateStr(w.at(-1).h),w.length,plus(low.margin,2)+' °C']),[19,42,89,136,160],8);
+  else para(soil.total?'Sin episodios en las horas evaluadas.':'Sin datos suficientes.',211);
+  para('Entre visitas la temperatura real del suelo puede variar. El cálculo estima el riesgo y no confirma la presencia de agua. La hoja Suelo horario del Excel contiene el detalle de cada comparación.',261);
   return doc;
 }

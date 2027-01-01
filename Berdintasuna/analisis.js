@@ -54,7 +54,64 @@ function consecutive(items,ok){
 function bounds(rows){
   return [extreme(rows,x=>x[0],-1)[0],extreme(rows,x=>x[0])[0]];
 }
-function analysis(rows,s){
+// El registro de suelo conserva minutos del reloj local, incluso entre dos muestras de aire.
+const tsName=g=>'TS'+g.slice(1);
+const soilDate=m=>new Date(m*60000).toISOString().slice(0,16);
+const soilStamp=m=>day(m/60,true)+' · '+soilDate(m).slice(-5);
+function soilMinute(str){
+  const m=Date.parse(str+'Z')/60000;
+  if(!Number.isInteger(m)||m<hourOf('2000-01-01')*60||m>=hourOf('2100-01-01')*60||soilDate(m)!==str)
+    throw Error('Fecha u hora de medición no válida.');
+  return m;
+}
+function soilLog(entries){
+  const dates=new Set();
+  for(const entry of entries){
+    if(!Number.isInteger(entry.m)||entry.m<hourOf('2000-01-01')*60||entry.m>=hourOf('2100-01-01')*60)throw Error('Fecha de suelo no válida.');
+    if(dates.has(entry.m))throw Error('Ya hay una medición en esa fecha y hora. Edita el registro existente.');
+    dates.add(entry.m);
+    if(!GS.some(g=>entry[g]!=null))throw Error('Introduce al menos una temperatura de suelo.');
+    for(const g of GS){
+      const t=entry[g];
+      if(t!=null&&(!Number.isFinite(t)||t< -60||t>80))throw Error(`${tsName(g)} debe estar entre −60 y 80 °C.`);
+    }
+  }
+  return [...entries].sort((a,b)=>a.m-b.m);
+}
+function soilAnalysis(interior,zone,entries){
+  const log=soilLog(entries);
+  const zones=GS.includes(zone)?[zone]:GS;
+  const riskHours=new Set(),assessed=new Set();
+  const points=zones.map(g=>{
+    const records=log.filter(r=>r[g]!=null);
+    let i=0,reading;
+    const samples=[];
+    for(const x of interior){
+      while(i<records.length&&records[i].m<=x.h*60)reading=records[i++];
+      if(!x[g])continue;
+      const sample={h:x.h,dew:x[g].d};
+      if(reading){
+        sample.m=reading.m;
+        sample.t=reading[g];
+        sample.margin=sample.t-sample.dew;
+        // Evitar falsos negativos debidos al redondeo de Magnus con HR del 100 %.
+        if(Math.abs(sample.margin)<1e-10)sample.margin=0;
+        sample.risk=sample.margin<=0;
+        assessed.add(x.h);
+        if(sample.risk)riskHours.add(x.h);
+      }
+      samples.push(sample);
+    }
+    const valid=samples.filter(x=>x.m!=null);
+    const runs=consecutive(valid,x=>x.risk);
+    return {g,ts:tsName(g),samples,valid,runs,low:extreme(valid,x=>x.margin,-1),
+      count:valid.filter(x=>x.risk).length};
+  });
+  const episodes=points.flatMap(p=>p.runs.map(w=>({g:p.g,ts:p.ts,w,low:extreme(w,x=>x.margin,-1)})))
+    .sort((a,b)=>b.w.length-a.w.length||a.w[0].h-b.w[0].h);
+  return {log,points,episodes,count:riskHours.size,total:assessed.size};
+}
+function analysis(rows,s,soilEntries=[]){
   const start=hourOf(s.from),end=hourOf(s.to)+23;
   const raw=rows.filter(([h])=>h>=start&&h<=end);
   const all=[...group(raw,x=>x[0])].sort((a,b)=>a[0]-b[0]).map(([h,list])=>{
@@ -103,9 +160,9 @@ function analysis(rows,s){
       minR:extreme(values,x=>x.r,-1)?.r,maxR:extreme(values,x=>x.r)?.r};
   });
   const episodes=consecutive(interior,x=>x.g.r>=s.threshold);
-  const risk=consecutive(interior,x=>x.g.d>=s.surface);
+  const soil=soilAnalysis(interior,s.zone,soilEntries);
   const common=all.filter(x=>x.n===3&&x.o);
-  return {all,raw,pairs,stats,interior,hours,daily,sensors,episodes,risk,common,
+  return {all,raw,pairs,stats,interior,hours,daily,sensors,episodes,soil,common,
     g3:mean(common,x=>x.G3.t-(x.G1.t+x.G2.t)/2),
     peak:extreme(hours.filter(x=>x.count),x=>x.abs),
     maxD:extreme(interior,x=>x.g.d),
